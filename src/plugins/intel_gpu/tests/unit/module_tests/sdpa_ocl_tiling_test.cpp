@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "test_utils.h"
@@ -262,5 +263,114 @@ TEST(SdpaOclTiling, HeadSizeBounds) {
         EXPECT_FALSE(sdpa_ocl_describe_tiling(arch, 576, 576, t));  // must return false, not assert
         EXPECT_FALSE(sdpa_ocl_describe_tiling(arch, 64, 1024, t));
     }
+}
+
+// Xe3p falls back to Xe3/Xe2 (with grf512 clear) for d_max == 32 and asymmetric vd_max != d_max pairs.
+TEST(SdpaOclTiling, Xe3pFallbackForSmallAndAsymmetricHeads) {
+    constexpr uint32_t grf512_bit = 1U << 11;
+    const std::vector<std::pair<size_t, size_t>> pairs = {{32, 32}, {128, 64}, {256, 128}, {512, 256}, {64, 128}, {128, 256}};
+    for (const auto& [k_head, v_head] : pairs) {
+        for (const auto stage : {SDPAOclTilingStage::pa_prefill, SDPAOclTilingStage::pa_mixed}) {
+            for (const int heads : {0, 1, 2}) {
+                if (stage == SDPAOclTilingStage::pa_prefill && heads != 0) {
+                    continue;
+                }
+                SDPAOclTilingRequest r;
+                r.stage = stage;
+                r.k_head_size = k_head;
+                r.v_head_size = v_head;
+                r.few_heads = heads == 1;
+                r.many_heads = heads == 2;
+                SCOPED_TRACE(describe(r));
+                SDPAOclTilingInfo xe3, xe3p;
+                const bool ok3 = sdpa_ocl_describe_tiling(gpu_arch::xe3, r, xe3);
+                ASSERT_EQ(ok3, sdpa_ocl_describe_tiling(gpu_arch::xe3p, r, xe3p));
+                if (!ok3) {
+                    continue;
+                }
+                EXPECT_TRUE(same_tiling(xe3, xe3p));
+                EXPECT_EQ(xe3p.flags & grf512_bit, 0U);
+            }
+        }
+    }
+}
+
+// Pin Xe3p's PA PREFILL / MIXED tile geometry, flags, and 256-GRF fallback bit (large_grf).
+TEST(SdpaOclTiling, Xe3pPaPrefillAndMixedTilingDetails) {
+    constexpr uint32_t large_grf_bit = 1U << 0;
+    constexpr uint32_t prefill_pipeline_bit = 1U << 1;
+    constexpr uint32_t v_prefetch_bit = 1U << 2;
+    constexpr uint32_t micro_math_bit = 1U << 4;
+    constexpr uint32_t mixed_prefetch_v_bit = 1U << 5;
+    constexpr uint32_t mixed_prefetch_k_bit = 1U << 6;
+    constexpr uint32_t grf512_bit = 1U << 11;
+
+    for (const size_t h : {128u, 256u, 512u}) {
+        SDPAOclTilingRequest r;
+        r.stage = SDPAOclTilingStage::pa_prefill;
+        r.k_head_size = h;
+        r.v_head_size = h;
+        SDPAOclTilingInfo t;
+        ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe3p, r, t));
+        EXPECT_EQ(t.kq_sg_tile_keys, 32);
+        EXPECT_EQ(t.kq_sg_tile_queries, 32);
+        EXPECT_EQ(t.kq_sg_per_wg_keys, 4);
+        EXPECT_EQ(t.kq_sg_per_wg_queries, h == 512u ? 2 : 4);
+        EXPECT_EQ(t.wide_reads, 1);
+        EXPECT_NE(t.flags & large_grf_bit, 0U);
+        EXPECT_NE(t.flags & prefill_pipeline_bit, 0U);
+        EXPECT_NE(t.flags & grf512_bit, 0U);
+        EXPECT_EQ((t.flags & v_prefetch_bit) != 0U, h != 512u);
+        EXPECT_EQ((t.flags & micro_math_bit) != 0U, h != 512u);
+    }
+
+    for (const size_t h : {64u, 128u}) {
+        SDPAOclTilingRequest r;
+        r.stage = SDPAOclTilingStage::pa_mixed;
+        r.k_head_size = h;
+        r.v_head_size = h;
+        r.many_heads = true;
+        SDPAOclTilingInfo t;
+        ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe3p, r, t));
+        EXPECT_EQ(t.kq_sg_tile_keys, 16);
+        EXPECT_EQ(t.kq_sg_tile_queries, 64);
+        EXPECT_EQ(t.kq_sg_per_wg_keys, 8);
+        EXPECT_EQ(t.kq_sg_per_wg_queries, 2);
+        EXPECT_NE(t.flags & large_grf_bit, 0U);
+        EXPECT_NE(t.flags & mixed_prefetch_v_bit, 0U);
+        EXPECT_NE(t.flags & mixed_prefetch_k_bit, 0U);
+        EXPECT_NE(t.flags & grf512_bit, 0U);
+    }
+
+    for (const size_t h : {256u, 512u}) {
+        for (const bool few_heads : {false, true}) {
+            SDPAOclTilingRequest r;
+            r.stage = SDPAOclTilingStage::pa_mixed;
+            r.k_head_size = h;
+            r.v_head_size = h;
+            r.few_heads = few_heads;
+            SDPAOclTilingInfo t;
+            ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe3p, r, t));
+            EXPECT_EQ(t.kq_sg_tile_keys, 16);
+            EXPECT_EQ(t.kq_sg_tile_queries, few_heads ? 32 : 64);
+            EXPECT_EQ(t.kq_sg_per_wg_keys, 16);
+            EXPECT_EQ(t.kq_sg_per_wg_queries, 1);
+            EXPECT_NE(t.flags & large_grf_bit, 0U);
+            EXPECT_NE(t.flags & mixed_prefetch_v_bit, 0U);
+            EXPECT_EQ(t.flags & mixed_prefetch_k_bit, 0U);
+            EXPECT_NE(t.flags & grf512_bit, 0U);
+        }
+    }
+}
+
+// GRF build-option selection: 512 GRF when requested and accepted by the compiler, otherwise falls back to 256 / 128 GRF.
+TEST(SdpaOclTiling, GrfBuildOptionSelection) {
+    EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe3p, true, true, true), " -cl-intel-512-GRF-per-thread");
+    EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe3p, true, true, false), " -cl-intel-256-GRF-per-thread");
+    EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe3p, true, false, false), "");
+    EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe3p, false, true, true), " -cl-intel-256-GRF-per-thread");
+    EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe2, false, true, false), " -cl-intel-256-GRF-per-thread");
+    EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe2, false, false, false), "");
+    EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe_hpg, false, false, false), " -cl-intel-256-GRF-per-thread");
 }
 #endif  // ENABLE_ONEDNN_FOR_GPU

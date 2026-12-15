@@ -89,6 +89,38 @@ bool query_register_file_size_option_supported(cldnn::engine& e, const cldnn::Ex
     return cache.at(device);
 }
 
+bool query_grf512_option_supported(cldnn::engine& e, const cldnn::ExecutionConfig& config) {
+    auto* device = e.get_device().get();
+    if (device->get_info().arch < gpu_arch::xe3p) {
+        return false;
+    }
+
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    static std::map<cldnn::device*, bool> cache;
+    if (cache.find(device) != cache.end()) {
+        return cache.at(device);
+    }
+
+    auto kernel_string = std::make_shared<cldnn::kernel_string>();
+    kernel_string->str = "kernel void grf512_check() {}";
+    kernel_string->options = "-cl-intel-512-GRF-per-thread";
+    kernel_string->entry_point = "grf512_check";
+    kernel_string->batch_compilation = true;
+
+    try {
+        cldnn::kernel_impl_params dummy_params;
+        auto kernels_cache_device_query = std::make_unique<cldnn::kernels_cache>(e, config, 0);
+        kernels_cache_device_query->add_kernels_source(dummy_params, {kernel_string}, false);
+        kernels_cache_device_query->build_all();
+        cache[device] = true;
+    } catch (std::exception&) {
+        cache[device] = false;
+    }
+
+    return cache.at(device);
+}
+
 bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config) {
     // Even though CM frontend is a component of Intel GPU driver on Windows, the version
     // may still be incompatible to existing CM kernels.

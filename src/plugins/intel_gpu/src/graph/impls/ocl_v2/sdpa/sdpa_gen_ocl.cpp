@@ -9,6 +9,7 @@
 #include "sdpa_gen_ocl.hpp"
 #include "paged_attention_opt.hpp"
 
+#include "common_utils/device_queries.hpp"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "intel_gpu/primitives/scaled_dot_product_attention.hpp"
 #include "ocl_v2/utils/jitter.hpp"
@@ -2078,6 +2079,16 @@ void fill_tiling_info(const sdpa_ocl_config_t& config, size_t d_max, SDPAOclTili
 
 }  // namespace
 
+const char* sdpa_ocl_grf_build_option(gpu_arch arch, bool want_grf512, bool want_grf256, bool grf512_supported) {
+    if (want_grf512 && grf512_supported) {
+        return " -cl-intel-512-GRF-per-thread";
+    }
+    if (want_grf256 || arch == gpu_arch::xe_hpg) {
+        return " -cl-intel-256-GRF-per-thread";
+    }
+    return "";
+}
+
 std::string SDPAOclGenerator::get_build_options(const kernel_impl_params& params_in) const {
     const SDPACanonicalParams canonical(params_in);
     const auto& params = canonical.get();
@@ -2088,13 +2099,14 @@ std::string SDPAOclGenerator::get_build_options(const kernel_impl_params& params
     extra_options += " -Dcl_intel_subgroup_split_matrix_multiply_accumulate";
     // 256 GRF halves the threads per EU, so only the tilings that ask for it take it ("Tiling" in the docs);
     // SDPA_OCL_256GRF=0/1 overrides that. xe_hpg always takes it: its tiles spill at 128 GRF. A grf512 tiling (Xe3p) takes
-    // 512 GRF instead; SDPA_OCL_512GRF=0/1 overrides that.
+    // 512 GRF when the compiler accepts it (probed once per device), falling back to 256 GRF otherwise;
+    // SDPA_OCL_512GRF=0/1 overrides the request.
     const auto tiling = make_problem(params, m_is_prefill, params.is_dynamic()).tiling;
-    if (env_int("SDPA_OCL_512GRF", tiling.grf512 ? 1 : 0) != 0) {
-        extra_options += " -cl-intel-512-GRF-per-thread";
-    } else if (env_int("SDPA_OCL_256GRF", tiling.large_grf ? 1 : 0) != 0 || params.get_device_info().arch == gpu_arch::xe_hpg) {
-        extra_options += " -cl-intel-256-GRF-per-thread";
-    }
+    const bool want_grf512 = env_int("SDPA_OCL_512GRF", tiling.grf512 ? 1 : 0) != 0;
+    const bool want_grf256 = env_int("SDPA_OCL_256GRF", tiling.large_grf ? 1 : 0) != 0;
+    const auto& prog = params.get_program();
+    const bool grf512_supported = want_grf512 && cldnn::query_grf512_option_supported(prog.get_engine(), prog.get_config());
+    extra_options += sdpa_ocl_grf_build_option(params.get_device_info().arch, want_grf512, want_grf256, grf512_supported);
 
     return base_options + extra_options;
 }

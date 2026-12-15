@@ -254,7 +254,8 @@ the table tiling applies. Two dispatchers implement this with a fallthrough swit
 
 Xe3p's PA PREFILL at `d_max` 128, 256 and 512 with `vd_max == d_max` (`solve_xe3p_pa_prefill_tiling()`): 32 x 32
 subgroup tiles with the loop changes and the wide K reads (`WIDE_READS` 1), compiled with 512 GRF (`grf512`,
-`-cl-intel-512-GRF-per-thread`; `SDPA_OCL_512GRF=0/1` overrides it).
+`-cl-intel-512-GRF-per-thread` when `query_grf512_option_supported()` succeeds, else falling back to 256 GRF;
+`SDPA_OCL_512GRF=0/1` overrides the request).
 
 - `d_max` 128 / 256: 4 x 4 subgroups (128 x 128) with `PREFETCH_V` and `MICRO_MATH`.
 - `d_max` 512: 4 x 2 subgroups (128 x 64), no V prefetch and no `MICRO_MATH` (one S*V accumulator takes half of the 512
@@ -728,7 +729,7 @@ called. Build with `-DSDPA_OCL_NO_GETENV=OFF` to use them.
 |---|---|
 | `SDPA_OCL_KQ_TILE_KEYS`, `_TILE_QUERIES`, `_PER_WG_KEYS`, `_PER_WG_QUERIES` | Override the KQ tiling (`kq_sg_tile_keys` 16 or 32). On xe_hpg they also drop the PA PREFILL kernel |
 | `SDPA_OCL_TRACE_CONFIG`, `SDPA_OCL_TRACE_STAGE` | Print the chosen tiling / PA stage |
-| `SDPA_OCL_256GRF`, `SDPA_OCL_DECODE_256GRF` | Large-GRF compile (always on for `SDPAOclGenerator` on xe_hpg) |
+| `SDPA_OCL_256GRF`, `SDPA_OCL_512GRF`, `SDPA_OCL_DECODE_256GRF` | Large-GRF compile (`SDPA_OCL_256GRF` always on for `SDPAOclGenerator` on xe_hpg; `SDPA_OCL_512GRF` takes 512 GRF on Xe3p+ when accepted by the compiler, else falls back to 256 GRF) |
 | `SDPA_OCL_V_PREFETCH`, `_V_PREFETCH_L3`, `_SM_BRANCHLESS`, `_MAX_SPLIT`, `_MASK_LAST` | PREFILL loop changes; `0` / `1` forces each off / on |
 | `SDPA_OCL_V_I8_PREFETCH` | Plain per-channel i8 V tile prefetch |
 | `SDPA_OCL_PLAIN_MIRROR`, `_PLAIN_TABLE_FLAGS`, `_PLAIN_D64`, `_PLAIN_D512`, `_PLAIN_DECODE` | Plain-SDPA stage tilings; `0` restores the bare table tile ("Stage tilings") |

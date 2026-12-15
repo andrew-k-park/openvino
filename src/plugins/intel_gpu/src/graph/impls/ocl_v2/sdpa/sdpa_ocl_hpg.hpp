@@ -78,4 +78,8 @@ SDPAOclDecodeTuningInfo sdpa_ocl_describe_decode_tuning(cldnn::gpu_arch arch,
                                                         size_t heads_num,
                                                         size_t kv_heads_num);
 
+// The GRF build option SDPAOclGenerator::get_build_options() appends: 512 GRF when requested and accepted by the
+// compiler, else 256 GRF (always on xe_hpg) or empty (128 GRF).
+const char* sdpa_ocl_grf_build_option(cldnn::gpu_arch arch, bool want_grf512, bool want_grf256, bool grf512_supported);
+
 }  // namespace ov::intel_gpu::ocl
